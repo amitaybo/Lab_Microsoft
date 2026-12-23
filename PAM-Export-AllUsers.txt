@@ -1,0 +1,106 @@
+#Requires -Version 5.1
+#Requires -Modules psPAS
+# READ ONLY in CyberArk. Writes local reports only.
+# First connect in the SAME PowerShell window using your normal authentication:
+# Import-Module psPAS
+# New-PASSession -BaseURI 'https://YOUR-PVWA' -Credential (Get-Credential) -type CyberArk
+# Rename TXT to PS1 before execution.
+# DIRECT memberships only. Group-derived access is not expanded.
+$ErrorActionPreference = 'Stop'
+Import-Module psPAS -ErrorAction Stop
+$OutputFolder = Join-Path (Join-Path $env:USERPROFILE 'Documents\PAM-Reports') ([guid]::NewGuid().ToString())
+$null = New-Item -ItemType Directory -Path $OutputFolder -Force
+$Rows = New-Object System.Collections.Generic.List[object]
+$Errors = New-Object System.Collections.Generic.List[object]
+$Groups = New-Object System.Collections.Generic.List[object]
+$Raw = New-Object System.Collections.Generic.List[object]
+function Log([string]$Message) {
+    $line = '{0} | {1}' -f (Get-Date -Format s), $Message
+    Write-Host $line
+    Add-Content -LiteralPath (Join-Path $OutputFolder 'Export.log') -Value $line -Encoding UTF8
+}
+function SaveCsv($Data, [string[]]$Columns, [string]$Name) {
+    $items = @($Data)
+    $path = Join-Path $OutputFolder $Name
+    if ($items.Count) {
+        $items | Select-Object -Property $Columns | Export-Csv -LiteralPath $path -NoTypeInformation -Encoding UTF8
+    } else {
+        Set-Content -LiteralPath $path -Value (($Columns | ForEach-Object { '"' + $_ + '"' }) -join ',') -Encoding UTF8
+    }
+}
+try {
+    $Users = @(Get-PASUser -ErrorAction Stop)
+    if (-not $Users.Count) { throw 'No users returned.' }
+    $ById = @{}
+    foreach ($u in $Users) {
+        $key = [string]$u.id
+        if (-not $key -or $ById.ContainsKey($key)) { throw 'Missing or duplicate user ID.' }
+        $ById[$key] = $u
+    }
+    ConvertTo-Json -InputObject $Users -Depth 30 | Set-Content (Join-Path $OutputFolder 'Users-Raw.json') -Encoding UTF8
+    $Safes = @(Get-PASSafe -ErrorAction Stop | Select-Object -ExpandProperty SafeName | Sort-Object -Unique)
+    if (-not $Safes.Count) { throw 'No visible safes returned.' }
+    $Safes | Set-Content (Join-Path $OutputFolder 'ScannedSafes.txt') -Encoding UTF8
+    $PermissionNames = @('UseAccounts','RetrieveAccounts','ListAccounts','AddAccounts','UpdateAccountContent','UpdateAccountProperties','InitiateCPMAccountManagementOperations','SpecifyNextAccountContent','RenameAccounts','DeleteAccounts','UnlockAccounts','ManageSafe','ManageSafeMembers','BackupSafe','ViewAuditLog','ViewSafeMembers','RequestsAuthorizationLevel1','RequestsAuthorizationLevel2','AccessWithoutConfirmation','CreateFolders','DeleteFolders','MoveAccountsAndFolders')
+    foreach ($safe in $Safes) {
+        Log "Reading safe: $safe"
+        try { $Members = @(Get-PASSafeMember -SafeName $safe -ErrorAction Stop) }
+        catch {
+            $Errors.Add([pscustomobject]@{SafeName=$safe; MemberName=''; Error=$_.Exception.Message})
+            Log "ERROR: $($_.Exception.Message)"
+            continue
+        }
+        foreach ($m in $Members) {
+            if ($m.MemberType -eq 'Group') {
+                $Groups.Add([pscustomobject]@{SafeName=$safe; GroupId=$m.MemberId; GroupName=$m.MemberName})
+                continue
+            }
+            if (-not $ById.ContainsKey([string]$m.MemberId)) {
+                $Errors.Add([pscustomobject]@{SafeName=$safe; MemberName=$m.MemberName; Error="Member not found in visible users; not classified as user."})
+                continue
+            }
+            $u = $ById[[string]$m.MemberId]
+            try {
+                $details = @(Get-PASSafeMember -SafeName $safe -MemberName $m.MemberName -ErrorAction Stop)
+                if ($details.Count -ne 1) { throw 'Expected one detailed membership.' }
+                $d = $details[0]
+                if ([string]$d.MemberId -ne [string]$u.id) { throw 'Member identity mismatch.' }
+                $Raw.Add([pscustomobject]@{SafeName=$safe; Member=$d})
+                if ($null -eq $d.Permissions) { throw 'Permissions object missing.' }
+                $row = [ordered]@{UserId=$u.id; UserName=$u.UserName; Source=$u.Source; UserType=$u.UserType; SafeName=$safe; MembershipExpirationDate=$d.MembershipExpirationDate; PermissionsReadOK=$true}
+                foreach ($p in $PermissionNames) {
+                    $prop = $d.Permissions.PSObject.Properties[$p]
+                    if ($null -eq $prop -or $prop.Value -isnot [bool]) {
+                        $row[$p]=$null
+                        $row['PermissionsReadOK']=$false
+                        $Errors.Add([pscustomobject]@{SafeName=$safe; MemberName=$m.MemberName; Error="Missing or non-Boolean permission: $p"})
+                    } else { $row[$p]=$prop.Value }
+                }
+                $row['PermissionsJson'] = ConvertTo-Json -InputObject $d.Permissions -Compress -Depth 10
+                $Rows.Add([pscustomobject]$row)
+            } catch {
+                $Errors.Add([pscustomobject]@{SafeName=$safe; MemberName=$m.MemberName; Error=$_.Exception.Message})
+                Log "ERROR: $($_.Exception.Message)"
+            }
+        }
+    }
+    $Summary = @(foreach ($u in $Users) {
+        $names = @($Rows | Where-Object { [string]$_.UserId -eq [string]$u.id } | Select-Object -ExpandProperty SafeName | Sort-Object -Unique)
+        [pscustomobject]@{UserId=$u.id; UserName=$u.UserName; Source=$u.Source; UserType=$u.UserType; DirectSafeCount=$names.Count; DirectSafeNames=($names -join '; '); ExportHasErrors=($Errors.Count -gt 0)}
+    })
+    SaveCsv $Summary @('UserId','UserName','Source','UserType','DirectSafeCount','DirectSafeNames','ExportHasErrors') 'UsersSummary.csv'
+    $columns = @('UserId','UserName','Source','UserType','SafeName','MembershipExpirationDate','PermissionsReadOK') + $PermissionNames + @('PermissionsJson')
+    SaveCsv ($Rows.ToArray()) $columns 'UserSafePermissions.csv'
+    SaveCsv ($Errors.ToArray()) @('SafeName','MemberName','Error') 'Errors.csv'
+    SaveCsv ($Groups.ToArray()) @('SafeName','GroupId','GroupName') 'SafeGroupMemberships.csv'
+    ConvertTo-Json -InputObject $Raw.ToArray() -Depth 40 | Set-Content (Join-Path $OutputFolder 'SafeMembers-Raw.json') -Encoding UTF8
+    Log "Finished. Users=$($Users.Count); Visible safes=$($Safes.Count); Direct memberships=$($Rows.Count); Errors=$($Errors.Count)"
+    Log "Reports: $OutputFolder"
+    if ($Errors.Count) { Write-Warning 'Partial export. Review Errors.csv.' }
+    Write-Host 'Scope: visible safes and DIRECT memberships only. Zero direct memberships does NOT mean no group access.'
+} catch {
+    Log "STOPPED: $($_.Exception.Message)"
+    throw
+}
+# Session remains open. Close manually when done: Close-PASSession
+
