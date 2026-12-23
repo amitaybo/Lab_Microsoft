@@ -1,0 +1,112 @@
+Import-Module ActiveDirectory -ErrorAction Stop
+
+# ===== הגדרות =====
+$ServersFile = "C:\Scripts\Servers.txt"
+$TargetOU    = "OU=Groups,OU=Servers,DC=contoso,DC=local"
+$LogFolder   = "C:\Logs\ADGroups"
+
+# ===== הכנת לוג =====
+New-Item -Path $LogFolder -ItemType Directory -Force -ErrorAction Stop |
+    Out-Null
+
+$LogFile = Join-Path $LogFolder (
+    "CreateGroups_{0}.log" -f (Get-Date -Format "yyyyMMdd_HHmmss")
+)
+
+function Write-Log {
+    param(
+        [string]$Message,
+
+        [ValidateSet("INFO", "SUCCESS", "ERROR")]
+        [string]$Level = "INFO"
+    )
+
+    $Line = "{0} [{1}] {2}" -f (
+        Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+    ), $Level, $Message
+
+    Add-Content -LiteralPath $LogFile -Value $Line -Encoding UTF8
+    Write-Host $Line
+}
+
+$Created = 0
+$Skipped = 0
+$Failed  = 0
+
+try {
+    Write-Log "Starting. File: $ServersFile | OU: $TargetOU"
+
+    # קריאת שמות השרתים, הסרת רווחים, שורות ריקות וכפילויות
+    $Servers = @(
+        Get-Content -LiteralPath $ServersFile -ErrorAction Stop |
+            ForEach-Object { $_.Trim() } |
+            Where-Object { $_ -ne "" } |
+            Sort-Object -Unique
+    )
+
+    if ($Servers.Count -eq 0) {
+        throw "The servers file contains no server names."
+    }
+
+    # שימוש באותו DC לכל הבדיקות והיצירות
+    $DC = (Get-ADDomainController -Discover -Writable -ErrorAction Stop).HostName
+
+    Get-ADOrganizationalUnit `
+        -Identity $TargetOU `
+        -Server $DC `
+        -ErrorAction Stop |
+        Out-Null
+
+    Write-Log "Loaded $($Servers.Count) unique server names. DC: $DC"
+
+    foreach ($ServerName in $Servers) {
+
+        # מאפשר שמות שרתים עם אותיות באנגלית, מספרים ומקפים
+        if ($ServerName -notmatch '^[A-Za-z0-9][A-Za-z0-9-]*$') {
+            Write-Log "Invalid server name; skipped: $ServerName" "ERROR"
+            $Failed++
+            continue
+        }
+
+        foreach ($Prefix in @("adm", "rdp")) {
+            $GroupName = "${Prefix}_${ServerName}"
+
+            try {
+                $ExistingGroup = Get-ADGroup -Filter {
+                    SamAccountName -eq $GroupName
+                } -Server $DC -ErrorAction Stop
+
+                if ($ExistingGroup) {
+                    Write-Log "Already exists; skipped: $GroupName | $($ExistingGroup.DistinguishedName)"
+                    $Skipped++
+                    continue
+                }
+
+                New-ADGroup `
+                    -Name $GroupName `
+                    -SamAccountName $GroupName `
+                    -GroupCategory Security `
+                    -GroupScope Universal `
+                    -Path $TargetOU `
+                    -Server $DC `
+                    -ErrorAction Stop
+
+                Write-Log "Created: $GroupName" "SUCCESS"
+                $Created++
+            }
+            catch {
+                Write-Log "Failed: $GroupName | $($_.Exception.Message)" "ERROR"
+                $Failed++
+            }
+        }
+    }
+
+    Write-Log "Finished. Created: $Created | Existing: $Skipped | Errors: $Failed"
+}
+catch {
+    Write-Log "Process failed: $($_.Exception.Message)" "ERROR"
+    throw
+}
+finally {
+    Write-Host "`nLog file: $LogFile"
+}
